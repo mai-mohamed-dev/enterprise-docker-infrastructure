@@ -1,0 +1,250 @@
+# =============================================================================
+# Secure Multi-Container Java Application — Docker Compose
+# Stack: nginx → tomcat → mariadb / memcached / rabbitmq
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# Shared security/resource hardening applied via YAML anchors
+# ---------------------------------------------------------------------------
+x-hardening: &hardening
+  security_opt:
+    - no-new-privileges:true   # prevent setuid/setgid privilege escalation
+  cap_drop: [ALL]              # drop every Linux capability; add back only what's needed
+  restart: unless-stopped
+
+# =============================================================================
+# Services
+# =============================================================================
+services:
+
+  # ---------------------------------------------------------------------------
+  # nginx — TLS-terminating reverse proxy (frontend network only)
+  # ---------------------------------------------------------------------------
+  nginx:
+    <<: *hardening
+    build:
+      context: ./nginx
+      dockerfile: DockerFile
+    image: vprofile/nginx:latest
+    container_name: vprofile-nginx
+    user: "101:101"            # non-root nginx user (matches alpine image uid)
+    cap_add:
+      - NET_BIND_SERVICE        # re-grant ONLY this cap so UID 101 can bind port 80
+    ports:
+      - "80:80"                 # host:container — nginx listens on port 80 (standard HTTP)
+    read_only: true             # immutable root filesystem
+    tmpfs:
+      - /tmp:uid=101,gid=101,size=32m
+      - /var/cache/nginx:uid=101,gid=101,size=32m
+      - /var/run:uid=101,gid=101,size=4m
+    networks:
+      - frontend
+    mem_limit: 128m
+    cpus: 0.25
+    depends_on:
+      tomcat:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/healthz || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---------------------------------------------------------------------------
+  # tomcat — Java EE application server (frontend + backend networks)
+  # ---------------------------------------------------------------------------
+  tomcat:
+    <<: *hardening
+    build:
+      context: ./tomcat
+      dockerfile: DockerFile
+    image: vprofile/tomcat:latest
+    container_name: vprofile-tomcat
+    user: "10001:10001"        # dedicated non-root tomcat user (created in Dockerfile)
+    environment:
+      JAVA_OPTS: "-XX:MaxRAMPercentage=70 -XX:+UseContainerSupport -Djava.security.egd=file:/dev/./urandom"
+      # Connection endpoints resolved via Docker DNS aliases
+      DB_HOST: db01
+      DB_PORT: "3306"
+      MEMCACHED_HOST: mc01
+      MEMCACHED_PORT: "11211"
+      RABBITMQ_HOST: rmq01
+      RABBITMQ_PORT: "5672"
+    read_only: true            # immutable root filesystem
+    tmpfs:
+      - /tmp:uid=10001,gid=10001,size=64m
+      - /usr/local/tomcat/temp:uid=10001,gid=10001,size=64m
+      - /usr/local/tomcat/work:uid=10001,gid=10001,size=128m
+      - /usr/local/tomcat/logs:uid=10001,gid=10001,size=64m
+    networks:
+      - frontend
+      - backend
+    mem_limit: 768m
+    cpus: 1.00
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      memcached:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://127.0.0.1:8080/login || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 90s       # allow JVM warmup + Spring context initialization
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # ---------------------------------------------------------------------------
+  # mariadb — Relational database (backend network only)
+  # ---------------------------------------------------------------------------
+  mariadb:
+    <<: *hardening
+    build:
+      context: ./mariadb
+      dockerfile: DockerFile
+    image: vprofile/mariadb:latest
+    container_name: vprofile-mariadb
+    user: "999:999"            # mysql system user inside the image
+    environment:
+      MARIADB_DATABASE: accounts
+      MARIADB_USER: admin
+      MARIADB_ROOT_HOST: "localhost"            # restrict root to socket only
+      MARIADB_ROOT_PASSWORD_FILE: /run/secrets/DB_ROOT_PASS
+      MARIADB_PASSWORD_FILE: /run/secrets/APP_DB_PASS
+    secrets:
+      - DB_ROOT_PASS
+      - APP_DB_PASS
+    volumes:
+      - db_data:/var/lib/mysql                 # named volume for persistence
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+      - /run/mysqld:uid=999,gid=999,mode=0755,size=16m
+    networks:
+      backend:
+        aliases: [db01]        # DNS alias used by Tomcat application.properties
+    mem_limit: 512m
+    cpus: 0.50
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---------------------------------------------------------------------------
+  # memcached — In-memory session / data cache (backend network only)
+  # ---------------------------------------------------------------------------
+  memcached:
+    <<: *hardening
+    build:
+      context: ./memcached
+      dockerfile: DockerFile
+    image: vprofile/memcached:latest
+    container_name: vprofile-memcached
+    user: "11211:11211"        # memcache system user (UID/GID 11211 in alpine image)
+    read_only: true
+    networks:
+      backend:
+        aliases: [mc01]        # DNS alias used by Tomcat application.properties
+    mem_limit: 128m
+    cpus: 0.25
+    healthcheck:
+      test: ["CMD-SHELL", "echo version | nc -w1 127.0.0.1 11211 | grep -q VERSION"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  # ---------------------------------------------------------------------------
+  # rabbitmq — AMQP message broker (backend network only)
+  # ---------------------------------------------------------------------------
+  rabbitmq:
+    <<: *hardening
+    build:
+      context: ./rabbitmq
+      dockerfile: DockerFile
+    image: vprofile/rabbitmq:latest
+    container_name: vprofile-rabbitmq
+    user: "999:999"            # rabbitmq system user inside the image
+    read_only: true            # immutable root filesystem; data dir is a named volume mount
+    environment:
+      RABBITMQ_DEFAULT_USER: test
+      # Password is loaded from the Docker Secret by docker-entrypoint-wrapper.sh
+      # (the official image does not support RABBITMQ_DEFAULT_PASS_FILE natively)
+    secrets:
+      - rabbitmq_password
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq       # named volume for durable queues
+    tmpfs:
+      - /tmp:mode=1777,size=64m
+    networks:
+      backend:
+        aliases: [rmq01]       # DNS alias used by Tomcat application.properties
+    mem_limit: 512m
+    cpus: 1.00
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 5672 && rabbitmq-diagnostics -q ping"]
+      interval: 10s
+      timeout: 15s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  frontend:
+    driver: bridge
+    name: vprofile_frontend
+  backend:
+    driver: bridge
+    name: vprofile_backend
+    internal: true             # no outbound internet access from backend containers
+
+# =============================================================================
+# Docker Secrets (read from host files — never baked into images)
+# =============================================================================
+secrets:
+  DB_ROOT_PASS:
+    file: ./secrets/DB_ROOT_PASS.txt
+  APP_DB_PASS:
+    file: ./secrets/APP_DB_PASS.txt
+  rabbitmq_password:
+    file: ./secrets/rabbitmq_password.txt
+
+# =============================================================================
+# Named Volumes (managed by Docker — survive container restarts/rebuilds)
+# =============================================================================
+volumes:
+  db_data:
+    name: vprofile_db_data
+  rabbitmq_data:
+    name: vprofile_rabbitmq_data

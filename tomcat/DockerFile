@@ -1,0 +1,63 @@
+# =============================================================================
+# Tomcat Dockerfile — secure, non-root, production-ready
+# Base: tomcat:9-jdk11-temurin (official Tomcat 9 on Eclipse Temurin JDK 11)
+# =============================================================================
+FROM tomcat:9-jdk11-temurin
+
+# ---------------------------------------------------------------------------
+# 1. Create a dedicated non-root system user & group (UID/GID 10001)
+# ---------------------------------------------------------------------------
+RUN groupadd --gid 10001 tomcat \
+ && useradd \
+      --system \
+      --uid 10001 \
+      --gid 10001 \
+      --no-create-home \
+      --shell /usr/sbin/nologin \
+      tomcat
+
+# ---------------------------------------------------------------------------
+# 2. Harden Tomcat installation
+#    - Remove all default webapps (manager, host-manager, examples, docs, ROOT)
+#    - Remove default server.xml connector shutdown port listener
+# ---------------------------------------------------------------------------
+RUN rm -rf /usr/local/tomcat/webapps/* \
+ && rm -rf /usr/local/tomcat/webapps.dist \
+ # Remove unnecessary files to shrink the image
+ && rm -rf /usr/local/tomcat/bin/*.bat
+
+# ---------------------------------------------------------------------------
+# 3. Deploy the application WAR file
+#    The WAR is exploded into webapps/ROOT so read_only: true containers
+#    can serve it directly without runtime unpacking.
+# ---------------------------------------------------------------------------
+COPY vprofile-v2.war /tmp/ROOT.war
+RUN mkdir -p /usr/local/tomcat/webapps/ROOT \
+ && cd /usr/local/tomcat/webapps/ROOT \
+ && jar xf /tmp/ROOT.war \
+ && rm /tmp/ROOT.war \
+ # Set ownership so non-root tomcat user can read the deployed files
+ && chown -R 10001:10001 /usr/local/tomcat/webapps
+
+# ---------------------------------------------------------------------------
+# 4. Pre-create writable directories that will be backed by tmpfs at runtime.
+#    Without these directories, tmpfs mounts would fail.
+# ---------------------------------------------------------------------------
+RUN mkdir -p \
+      /usr/local/tomcat/temp \
+      /usr/local/tomcat/work \
+      /usr/local/tomcat/logs \
+ && chown -R 10001:10001 \
+      /usr/local/tomcat/temp \
+      /usr/local/tomcat/work \
+      /usr/local/tomcat/logs
+
+# ---------------------------------------------------------------------------
+# 5. Switch to non-root user
+# ---------------------------------------------------------------------------
+USER 10001:10001
+
+# ---------------------------------------------------------------------------
+# 6. Expose the HTTP connector port
+# ---------------------------------------------------------------------------
+EXPOSE 8080

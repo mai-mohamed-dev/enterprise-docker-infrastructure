@@ -1,0 +1,29 @@
+# =============================================================================
+# RabbitMQ Dockerfile — AMQP message broker with management UI
+# Base: rabbitmq:3.13-management-alpine (includes HTTP management plugin)
+# =============================================================================
+FROM rabbitmq:3.13-management-alpine
+
+# ---------------------------------------------------------------------------
+# Default AMQP username.
+# NOTE: The official rabbitmq image does NOT natively support *_FILE env vars
+#       for RABBITMQ_DEFAULT_PASS. We use a wrapper entrypoint (below) to
+#       read the Docker Secret file and export the password before startup.
+# ---------------------------------------------------------------------------
+ENV RABBITMQ_DEFAULT_USER=test
+
+# ---------------------------------------------------------------------------
+# Copy and install the entrypoint wrapper that reads the Docker Secret file
+# and exports RABBITMQ_DEFAULT_PASS before delegating to the official entrypoint.
+# ---------------------------------------------------------------------------
+COPY --chmod=755 docker-entrypoint-wrapper.sh /usr/local/bin/docker-entrypoint-wrapper.sh
+
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint-wrapper.sh"]
+CMD ["rabbitmq-server"]
+
+# ---------------------------------------------------------------------------
+# Expose ports:
+#   5672  — AMQP protocol port (used by Tomcat/Spring AMQP)
+#   15672 — HTTP management UI (accessible only within the backend network)
+# ---------------------------------------------------------------------------
+EXPOSE 5672 15672

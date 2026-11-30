@@ -1,0 +1,26 @@
+# =============================================================================
+# MariaDB Dockerfile — secure database container
+# Base: mariadb:10.11 (LTS, official image)
+# =============================================================================
+FROM mariadb:10.11
+
+# ---------------------------------------------------------------------------
+# 1. Copy initialization SQL into the Docker entrypoint init directory.
+#    The official MariaDB image runs all *.sql files in /docker-entrypoint-initdb.d/
+#    on first startup (when /var/lib/mysql is empty).
+#    --chmod=644 ensures it's not executable.
+# ---------------------------------------------------------------------------
+COPY --chmod=644 db_backup.sql /docker-entrypoint-initdb.d/01_schema_data.sql
+
+# ---------------------------------------------------------------------------
+# 2. Declare environment variables for the MariaDB entrypoint.
+#    Passwords are injected via Docker Secrets (files at /run/secrets/).
+# ---------------------------------------------------------------------------
+ENV MARIADB_DATABASE=accounts \
+    MARIADB_USER=admin \
+    MARIADB_ROOT_HOST=localhost
+
+# ---------------------------------------------------------------------------
+# 3. Expose the MariaDB port (not published to the host — backend network only)
+# ---------------------------------------------------------------------------
+EXPOSE 3306

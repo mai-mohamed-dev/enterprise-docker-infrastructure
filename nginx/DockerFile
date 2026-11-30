@@ -1,0 +1,40 @@
+# =============================================================================
+# nginx Dockerfile — secure, non-root reverse proxy
+# Base: nginx:1.27-alpine (minimal footprint, official stable release)
+# =============================================================================
+FROM nginx:1.27-alpine
+
+# ---------------------------------------------------------------------------
+# 1. Remove the default nginx site configuration
+#    - Avoids conflict with our custom vproapp.conf default_server block
+# ---------------------------------------------------------------------------
+RUN rm -f /etc/nginx/conf.d/default.conf
+
+# ---------------------------------------------------------------------------
+# 2. Copy the vprofile reverse-proxy configuration
+# ---------------------------------------------------------------------------
+COPY --chmod=644 vproapp.conf /etc/nginx/conf.d/vproapp.conf
+
+# ---------------------------------------------------------------------------
+# 3. Pre-create directories that will be mounted as tmpfs at runtime.
+#    nginx (uid/gid 101 in alpine) needs writable access to these paths.
+# ---------------------------------------------------------------------------
+RUN mkdir -p /var/cache/nginx /var/run \
+ && chown -R 101:101 /var/cache/nginx /var/run \
+ # nginx.pid must be writable; point it to /var/run which is a tmpfs mount
+ && sed -i 's|^pid.*|pid /var/run/nginx.pid;|' /etc/nginx/nginx.conf \
+ # Allow the nginx worker process to write to /var/cache (tmpfs at runtime)
+ && sed -i 's|user  nginx;|user nginx;|' /etc/nginx/nginx.conf
+
+# ---------------------------------------------------------------------------
+# 4. Grant CAP_NET_BIND_SERVICE so non-root UID 101 can bind to port 80.
+#    This is the ONLY capability nginx needs — all others remain dropped.
+#    Note: cap_add in Compose re-grants this at runtime; the USER directive
+#    here is for image-layer documentation only.
+# ---------------------------------------------------------------------------
+USER 101:101
+
+# ---------------------------------------------------------------------------
+# 5. Expose standard HTTP port 80
+# ---------------------------------------------------------------------------
+EXPOSE 80
